@@ -28,7 +28,7 @@ for cmd_pkg in \
     "mkfs.vfat:dosfstools" \
     "mkfs.ntfs:ntfs-3g" \
     "wimlib-imagex:wimtools" \
-    "mkfs.exfat:exfatprogs" \
+    "mkfs.exfat:exfatprogs" "sgdisk:gdisk" \
     "zenity:zenity" \
     "pkexec:pkexec"; do
     cmd="${cmd_pkg%%:*}"

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="winusb-maker"
-APP_VERSION="2.4.2"
+APP_VERSION="2.5.0"
 RELEASE="1"
 ARCH="noarch"
 OUT_RPM="${APP_NAME}-${APP_VERSION}-${RELEASE}.${ARCH}.rpm"
@@ -52,6 +52,7 @@ Requires:       dosfstools
 Requires:       ntfs-3g
 Requires:       wimlib-utils
 Requires:       exfatprogs
+Requires:       gdisk
 Requires:       zenity
 Requires:       polkit
 

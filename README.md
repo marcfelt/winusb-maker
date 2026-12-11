@@ -18,7 +18,7 @@ Aplicativo desktop para **Linux Mint (Cinnamon)** e distribuições baseadas em 
 
 ### Opção 1: Pacote `.deb` (Recomendado)
 
-Baixe o arquivo `winusb-maker_2.4.2_all.deb` na aba [Releases](https://github.com/marcfelt/winusb-maker/releases) e instale via terminal (resolve todas as dependências automaticamente):
+Baixe o arquivo `winusb-maker_2.5.0_all.deb` na aba [Releases](https://github.com/marcfelt/winusb-maker/releases) e instale via terminal (resolve todas as dependências automaticamente):
 
 ```bash
-sudo apt install ./winusb-maker_2.4.2_all.deb
+sudo apt install ./winusb-maker_2.5.0_all.deb

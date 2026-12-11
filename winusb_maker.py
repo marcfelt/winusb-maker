@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-WinUSB Maker v2.4.2
+WinUSB Maker v2.5.0
 Interface clone fiel do balenaEtcher com validação pós-gravação (BOOTX64.EFI + BCD),
 detecção automática de versão da ISO (Win 10/11/Server e install.wim/install.esd),
 split local rápido, injeção automática de drivers Intel RST/VMD, limpeza rápida
-de pendrive para uso comum, I/O USB fluido sem bloqueio de pré-alocação e
-persistência de preferências.
+de pendrive para uso comum, conversão instantânea GPT <-> MBR sem regravar a ISO,
+I/O USB fluido sem bloqueio de pré-alocação e persistência de preferências.
 """
 
 import json
@@ -18,7 +18,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-APP_VERSION = "2.4.2"
+APP_VERSION = "2.5.0"
 CONFIG_DIR = os.path.expanduser("~/.config/winusb-maker")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 DRIVERS_DIR = os.path.join(CONFIG_DIR, "drivers")
@@ -219,6 +219,147 @@ def unmount_device_partitions(dev: str):
             run(["umount", "-f", p], check=False)
 
 
+def install_mbr_bootloader(dev: str, p1: str, fs_mode: str, mnt_usb: str):
+    '''Grava o setor de boot Legacy BIOS (ms-sys ou GRUB chainloader para bootmgr).'''
+    if shutil.which("ms-sys"):
+        print("PROGRESS:80:Gravando setor de boot Windows (ms-sys)...:---", flush=True)
+        run(["ms-sys", "-7", dev], check=False)
+        run(["ms-sys", "-n", p1], check=False)
+    elif shutil.which("grub-install"):
+        print("PROGRESS:80:Gravando bootloader Legacy BIOS (GRUB)...:---", flush=True)
+        run([
+            "grub-install",
+            "--target=i386-pc",
+            f"--boot-directory={os.path.join(mnt_usb, 'boot')}",
+            "--force",
+            dev,
+        ], check=False)
+        grub_cfg_dir = os.path.join(mnt_usb, "boot", "grub")
+        os.makedirs(grub_cfg_dir, exist_ok=True)
+        mod = "fat" if fs_mode in ("vfat", "fat32") else "ntfs"
+        with open(os.path.join(grub_cfg_dir, "grub.cfg"), "w") as gf:
+            gf.write(
+                f'insmod {mod}\n'
+                'insmod search_label\n'
+                'search --no-floppy --label WINDOWS --set=root\n'
+                'ntldr /bootmgr\n'
+                'boot\n'
+            )
+
+
+def convert_partition_table():
+    '''Converte a tabela de partição (GPT <-> MBR) preservando os dados da partição 1.'''
+    dev = sys.argv[2]
+    target_scheme = sys.argv[3].lower()  # "mbr" ou "gpt"
+
+    if not dev.startswith("/dev/") or len(dev) < 8:
+        raise RuntimeError(f"Dispositivo inválido: {dev}")
+
+    if not shutil.which("sgdisk"):
+        raise RuntimeError(
+            "O utilitário 'sgdisk' (pacote gdisk) não está instalado.\n"
+            "Instale com: sudo apt install gdisk"
+        )
+
+    part_sep = "p" if dev[-1].isdigit() else ""
+    p1 = f"{dev}{part_sep}1"
+
+    if not os.path.exists(p1):
+        raise RuntimeError(f"Partição {p1} não encontrada no dispositivo {dev}.")
+
+    # Garante que existe apenas 1 partição no disco
+    parts = [
+        line.strip()
+        for line in run(["lsblk", "-ln", "-o", "NAME,TYPE", dev], check=True).splitlines()
+        if line.strip().endswith("part")
+    ]
+    if len(parts) != 1:
+        raise RuntimeError(
+            f"A conversão rápida exige exatamente 1 partição no pendrive (encontradas: {len(parts)}).\n"
+            "Use a gravação completa para recriar o layout do zero."
+        )
+
+    fs_type = run(["blkid", "-o", "value", "-s", "TYPE", p1], check=False).strip().lower()
+    if fs_type not in ("vfat", "ntfs"):
+        raise RuntimeError(
+            f"Sistema de arquivos não suportado para conversão ({fs_type or 'desconhecido'}).\n"
+            "Apenas partições FAT32 ou NTFS do Windows podem ser convertidas."
+        )
+
+    print("PROGRESS:15:Desmontando partição do pendrive...:---", flush=True)
+    unmount_device_partitions(dev)
+
+    if target_scheme == "mbr":
+        print("PROGRESS:40:Convertendo tabela GPT -> MBR sem apagar dados...:---", flush=True)
+        # Converte partição 1 para MBR e remove cabeçalhos GPT secundários
+        run(["sgdisk", "-m", "1", dev])
+        # Ajusta tipo MBR: 0x0C (FAT32 LBA) ou 0x07 (NTFS)
+        mbr_type = "0c" if fs_type == "vfat" else "07"
+        run(["sfdisk", "--part-type", dev, "1", mbr_type], check=False)
+        run(["parted", "-s", dev, "set", "1", "boot", "on"])
+        run(["partprobe", dev], check=False)
+        time.sleep(2)
+
+        tmp_mnt = tempfile.mkdtemp(prefix="winusb_conv_")
+        try:
+            print("PROGRESS:65:Configurando bootloader Legacy BIOS (MBR)...:---", flush=True)
+            if fs_type == "ntfs":
+                res_ntfs3 = subprocess.run(["mount", "-t", "ntfs3", "-o", "noatime", p1, tmp_mnt], capture_output=True)
+                if res_ntfs3.returncode != 0:
+                    run(["mount", "-o", "noatime,big_writes", p1, tmp_mnt])
+            else:
+                run(["mount", "-o", "noatime", p1, tmp_mnt])
+
+            if not os.path.isfile(os.path.join(tmp_mnt, "bootmgr")):
+                raise RuntimeError("Arquivo 'bootmgr' não encontrado na raiz do pendrive para boot MBR.")
+
+            install_mbr_bootloader(dev, p1, fs_type, tmp_mnt)
+            run(["sync"])
+        finally:
+            run(["umount", "-f", tmp_mnt], check=False)
+            shutil.rmtree(tmp_mnt, ignore_errors=True)
+
+    elif target_scheme == "gpt":
+        print("PROGRESS:40:Convertendo tabela MBR -> GPT sem apagar dados...:---", flush=True)
+        run(["sgdisk", "-g", dev])
+        if fs_type == "vfat":
+            run(["sgdisk", "-t", "1:ef00", dev])
+            run(["parted", "-s", dev, "set", "1", "esp", "on"])
+            run(["parted", "-s", dev, "set", "1", "boot", "on"])
+        else:
+            run(["sgdisk", "-t", "1:0700", dev])
+            run(["parted", "-s", dev, "set", "1", "msftdata", "on"])
+
+        run(["partprobe", dev], check=False)
+        time.sleep(2)
+
+        tmp_mnt = tempfile.mkdtemp(prefix="winusb_conv_")
+        try:
+            print("PROGRESS:75:Validando arquivos de boot UEFI (BOOTX64.EFI + BCD)...:---", flush=True)
+            if fs_type == "ntfs":
+                res_ntfs3 = subprocess.run(["mount", "-t", "ntfs3", "-o", "noatime", p1, tmp_mnt], capture_output=True)
+                if res_ntfs3.returncode != 0:
+                    run(["mount", "-o", "noatime,big_writes", p1, tmp_mnt])
+            else:
+                run(["mount", "-o", "noatime", p1, tmp_mnt])
+
+            efi_file = os.path.join(tmp_mnt, "EFI", "BOOT", "BOOTX64.EFI")
+            bcd_file = os.path.join(tmp_mnt, "EFI", "Microsoft", "Boot", "BCD")
+            if not os.path.isfile(efi_file) or not os.path.isfile(bcd_file):
+                raise RuntimeError(
+                    "Arquivos UEFI (BOOTX64.EFI ou BCD) ausentes neste pendrive.\n"
+                    "Grave a ISO novamente em modo GPT."
+                )
+            run(["sync"])
+        finally:
+            run(["umount", "-f", tmp_mnt], check=False)
+            shutil.rmtree(tmp_mnt, ignore_errors=True)
+    else:
+        raise RuntimeError(f"Esquema de destino inválido: {target_scheme}")
+
+    print(f"PROGRESS:100:Tabela convertida para {target_scheme.upper()} sem perda de dados!:Concluído", flush=True)
+
+
 def format_clean_usb():
     '''Limpa assinaturas de boot e formata o pendrive para uso comum (exFAT ou NTFS).'''
     dev = sys.argv[2]
@@ -283,7 +424,6 @@ def ensure_uefi_bootloader(mnt_iso: str, mnt_usb: str):
     os.makedirs(efi_boot_dir, exist_ok=True)
     os.makedirs(efi_ms_boot_dir, exist_ok=True)
 
-    # 1. Garante cópia case-insensitive de toda a árvore efi/microsoft/boot e boot/ da ISO
     for root, _, files in os.walk(mnt_iso):
         rel_root = os.path.relpath(root, mnt_iso).replace("\\", "/")
         low_root = rel_root.lower()
@@ -307,7 +447,6 @@ def ensure_uefi_bootloader(mnt_iso: str, mnt_usb: str):
                 if not os.path.exists(dst_fp):
                     shutil.copy2(os.path.join(root, f), dst_fp)
 
-    # Fallback: se BCD não estava em efi/microsoft/boot, copia de boot/bcd
     target_bcd = os.path.join(efi_ms_boot_dir, "BCD")
     if not os.path.isfile(target_bcd):
         for candidate in (
@@ -319,7 +458,6 @@ def ensure_uefi_bootloader(mnt_iso: str, mnt_usb: str):
                 print("[UEFI] Arquivo BCD restaurado em EFI/Microsoft/Boot/BCD", flush=True)
                 break
 
-    # 2. Garante EFI/BOOT/BOOTX64.EFI
     target_efi = os.path.join(efi_boot_dir, "BOOTX64.EFI")
     if os.path.isfile(target_efi) and os.path.getsize(target_efi) > 100000:
         return
@@ -387,6 +525,10 @@ def validate_written_files(mnt_iso: str, mnt_usb: str, was_split: bool, inject_d
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--format-clean":
         format_clean_usb()
+        return
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--convert-pttable":
+        convert_partition_table()
         return
 
     iso_path = sys.argv[1]
@@ -525,7 +667,7 @@ def main():
         last_update = 0.0
         min_copy_pct = 25.0
         max_copy_pct = 90.0
-        chunk_size = 1024 * 1024  # 1 MB para atualização fluida e resposta imediata
+        chunk_size = 1024 * 1024
 
         for src_fp, rel_fp, sz in file_list:
             if CANCELLED:
@@ -561,30 +703,7 @@ def main():
         ensure_uefi_bootloader(mnt_iso, mnt_usb)
 
         if part_scheme == "mbr":
-            if shutil.which("ms-sys"):
-                print("PROGRESS:92:Gravando setor de boot Windows (ms-sys)...:92.0%", flush=True)
-                run(["ms-sys", "-7", dev], check=False)
-                run(["ms-sys", "-n", p1], check=False)
-            elif shutil.which("grub-install"):
-                print("PROGRESS:92:Gravando bootloader Legacy BIOS (GRUB)...:92.0%", flush=True)
-                run([
-                    "grub-install",
-                    "--target=i386-pc",
-                    f"--boot-directory={os.path.join(mnt_usb, 'boot')}",
-                    "--force",
-                    dev,
-                ], check=False)
-                grub_cfg_dir = os.path.join(mnt_usb, "boot", "grub")
-                os.makedirs(grub_cfg_dir, exist_ok=True)
-                mod = "fat" if fs_mode == "fat32" else "ntfs"
-                with open(os.path.join(grub_cfg_dir, "grub.cfg"), "w") as gf:
-                    gf.write(
-                        f'insmod {mod}\n'
-                        'insmod search_label\n'
-                        'search --no-floppy --label WINDOWS --set=root\n'
-                        'ntldr /bootmgr\n'
-                        'boot\n'
-                    )
+            install_mbr_bootloader(dev, p1, fs_mode, mnt_usb)
 
         print("PROGRESS:93:Finalizando escrita na memória flash (sync)...:Aguarde", flush=True)
         run(["sync"])
@@ -1078,15 +1197,15 @@ class CustomDialog(tk.Toplevel):
 
 
 class TargetSelectDialog(tk.Toplevel):
-    """Modal estilo balenaEtcher para selecionar ou limpar/formatar o pendrive USB."""
+    """Modal estilo balenaEtcher para selecionar, converter GPT/MBR ou limpar o pendrive USB."""
 
-    def __init__(self, parent, devices: list, current_path: str, on_refresh, on_clean_format):
+    def __init__(self, parent, devices: list, current_path: str, on_refresh):
         super().__init__(parent)
         self.selected_device = None
         self.clean_request = None
+        self.convert_request = None
         self.devices = devices
         self.on_refresh = on_refresh
-        self.on_clean_format = on_clean_format
         self.radio_var = tk.StringVar(value=current_path)
         self.clean_fs_var = tk.StringVar(value="exFAT")
 
@@ -1130,23 +1249,24 @@ class TargetSelectDialog(tk.Toplevel):
         footer = tk.Frame(body, bg=THEME["bg_main"])
         footer.pack(fill="x")
 
-        clean_box = tk.Frame(footer, bg=THEME["bg_main"])
-        clean_box.pack(side="left")
+        # Ferramentas rápidas à esquerda: Limpar USB e Converter GPT <-> MBR
+        tools_box = tk.Frame(footer, bg=THEME["bg_main"])
+        tools_box.pack(side="left")
 
         self.clean_select = ModernSelect(
-            clean_box,
+            tools_box,
             variable=self.clean_fs_var,
             options=["exFAT", "NTFS"],
-            width=78,
+            width=74,
             height=32,
         )
-        self.clean_select.pack(side="left", padx=(0, 6))
+        self.clean_select.pack(side="left", padx=(0, 5))
 
         self.btn_clean = PillButton(
-            clean_box,
+            tools_box,
             text="Limpar USB",
             command=self._trigger_clean,
-            width=105,
+            width=94,
             height=34,
             bg_parent=THEME["bg_main"],
             fill_color="#d97706",
@@ -1154,13 +1274,28 @@ class TargetSelectDialog(tk.Toplevel):
             text_color="#ffffff",
             font=("Sans", 8, "bold"),
         )
-        self.btn_clean.pack(side="left")
+        self.btn_clean.pack(side="left", padx=(0, 8))
 
+        self.btn_convert = PillButton(
+            tools_box,
+            text="GPT ↔ MBR",
+            command=self._trigger_convert,
+            width=96,
+            height=34,
+            bg_parent=THEME["bg_main"],
+            fill_color=THEME["bg_surface"],
+            hover_color=THEME["bg_input"],
+            text_color=THEME["fg_text"],
+            font=("Sans", 8, "bold"),
+        )
+        self.btn_convert.pack(side="left")
+
+        # Botões principais à direita
         btn_ok = PillButton(
             footer,
             text="Selecionar",
             command=self._confirm,
-            width=115,
+            width=105,
             height=34,
             bg_parent=THEME["bg_main"],
             fill_color=THEME["accent"],
@@ -1172,7 +1307,7 @@ class TargetSelectDialog(tk.Toplevel):
             footer,
             text="Cancelar",
             command=self.destroy,
-            width=95,
+            width=88,
             height=34,
             bg_parent=THEME["bg_main"],
             fill_color=THEME["bg_input"],
@@ -1180,7 +1315,9 @@ class TargetSelectDialog(tk.Toplevel):
             text_color=THEME["fg_text"],
             font=("Sans", 9),
         )
-        btn_cancel.pack(side="right", padx=(0, 8))
+        btn_cancel.pack(side="right", padx=(0, 6))
+
+        self._update_convert_button()
 
         self.bind("<Return>", lambda e: self._confirm())
         self.bind("<Escape>", lambda e: self.destroy())
@@ -1190,7 +1327,7 @@ class TargetSelectDialog(tk.Toplevel):
         ph = parent.winfo_height()
         px = parent.winfo_rootx()
         py = parent.winfo_rooty()
-        dw = max(475, self.winfo_reqwidth())
+        dw = max(555, self.winfo_reqwidth())
         dh = self.winfo_reqheight()
         x = px + max(0, (pw - dw) // 2)
         y = py + max(0, (ph - dh) // 2)
@@ -1204,6 +1341,20 @@ class TargetSelectDialog(tk.Toplevel):
         if self.devices and not any(d["path"] == self.radio_var.get() for d in self.devices):
             self.radio_var.set(self.devices[0]["path"])
         self._render_items()
+        self._update_convert_button()
+
+    def _update_convert_button(self):
+        dev = self._get_chosen_device()
+        if not dev:
+            self.btn_convert.set_style(text="GPT ↔ MBR", enabled=False)
+            return
+        pt = (dev.get("pttype") or "").lower()
+        if pt == "gpt":
+            self.btn_convert.set_style(text="GPT → MBR", enabled=True)
+        elif pt in ("dos", "msdos", "mbr"):
+            self.btn_convert.set_style(text="MBR → GPT", enabled=True)
+        else:
+            self.btn_convert.set_style(text="GPT ↔ MBR", enabled=False)
 
     def _render_items(self):
         for w in self.list_frame.winfo_children():
@@ -1247,6 +1398,7 @@ class TargetSelectDialog(tk.Toplevel):
                 text=f"  {dev['model']}  ({dev['size']})",
                 variable=self.radio_var,
                 value=dev["path"],
+                command=self._update_convert_button,
                 bg=THEME["bg_surface"],
                 fg=THEME["fg_text"],
                 selectcolor=THEME["bg_input"],
@@ -1256,9 +1408,14 @@ class TargetSelectDialog(tk.Toplevel):
             )
             rb.pack(side="left")
 
+            pt_label = (dev.get("pttype") or "").upper()
+            if pt_label == "DOS":
+                pt_label = "MBR"
+            badge_text = f"{dev['path']} • {pt_label}" if pt_label else dev["path"]
+
             tk.Label(
                 row,
-                text=dev["path"],
+                text=badge_text,
                 font=("Monospace", 8, "bold"),
                 bg=THEME["bg_input"],
                 fg=THEME["fg_muted"],
@@ -1278,6 +1435,15 @@ class TargetSelectDialog(tk.Toplevel):
         if not dev:
             return
         self.clean_request = (dev, self.clean_fs_var.get().lower())
+        self.destroy()
+
+    def _trigger_convert(self):
+        dev = self._get_chosen_device()
+        if not dev:
+            return
+        pt = (dev.get("pttype") or "").lower()
+        target_scheme = "mbr" if pt == "gpt" else "gpt"
+        self.convert_request = (dev, target_scheme)
         self.destroy()
 
     def _confirm(self):
@@ -1770,7 +1936,7 @@ class WinUSBMakerApp:
         devices = []
         try:
             res = subprocess.run(
-                ["lsblk", "-J", "-o", "NAME,SIZE,MODEL,TRAN,RM,TYPE"],
+                ["lsblk", "-J", "-o", "NAME,SIZE,MODEL,TRAN,RM,TYPE,PTTYPE"],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -1785,7 +1951,13 @@ class WinUSBMakerApp:
                     dev_path = f"/dev/{dev['name']}"
                     model = (dev.get("model") or "Pendrive USB").strip()
                     size = dev.get("size") or "?"
-                    devices.append({"path": dev_path, "model": model, "size": size})
+                    pttype = (dev.get("pttype") or "").lower()
+                    devices.append({
+                        "path": dev_path,
+                        "model": model,
+                        "size": size,
+                        "pttype": pttype,
+                    })
         except Exception as e:
             self.log(f"Erro ao listar USB: {e}")
 
@@ -1800,8 +1972,12 @@ class WinUSBMakerApp:
         self.selected_dev = dev
         if dev:
             short_model = dev["model"] if len(dev["model"]) <= 20 else dev["model"][:17] + "..."
+            pt = (dev.get("pttype") or "").upper()
+            if pt == "DOS":
+                pt = "MBR"
+            pt_suffix = f" • {pt}" if pt else ""
             self.usb_title_var.set(short_model)
-            self.usb_sub_var.set(f"{dev['path']} • {dev['size']}")
+            self.usb_sub_var.set(f"{dev['path']} • {dev['size']}{pt_suffix}")
         else:
             self.usb_title_var.set("Select target")
             self.usb_sub_var.set("Nenhum USB selecionado")
@@ -1818,12 +1994,15 @@ class WinUSBMakerApp:
             devices=devices,
             current_path=cur_path,
             on_refresh=lambda: self.scan_usb_devices(auto_select=False),
-            on_clean_format=self.start_clean_format,
         )
         if dlg.clean_request:
             dev_target, clean_fs = dlg.clean_request
             self._apply_selected_device(dev_target)
             self.start_clean_format(dev_target, clean_fs)
+        elif dlg.convert_request:
+            dev_target, target_scheme = dlg.convert_request
+            self._apply_selected_device(dev_target)
+            self.start_convert_pttable(dev_target, target_scheme)
         elif dlg.selected_device:
             self._apply_selected_device(dlg.selected_device)
 
@@ -1848,6 +2027,47 @@ class WinUSBMakerApp:
             self.flow_view.pack(fill="x")
             self.draw_etcher_stage()
         self.resize_window()
+
+    def start_convert_pttable(self, dev: dict, target_scheme: str):
+        if self.is_running:
+            return
+
+        src_scheme = "GPT" if target_scheme == "mbr" else "MBR"
+        dst_scheme = target_scheme.upper()
+
+        confirm = self.show_confirm(
+            f"Converter {src_scheme} → {dst_scheme}",
+            f"Alterar tabela de partição para {dst_scheme}?",
+            f"Dispositivo: {dev['model']} ({dev['path']} • {dev['size']})\n"
+            f"Conversão rápida in-place: {src_scheme} → {dst_scheme}\n\n"
+            "Os arquivos do Windows já gravados no pendrive serão preservados sem precisar copiar a ISO novamente.",
+            kind="info",
+            confirm_text=f"Converter para {dst_scheme}",
+            cancel_text="Voltar",
+        )
+        if not confirm:
+            return
+
+        self.is_running = True
+        self.cancel_requested = False
+        self.progress["value"] = 0
+        self.status_var.set("Aguardando autenticação...")
+        self.stats_var.set("0%")
+        self.switch_view(True, allow_cancel=False)
+        self.log(f"Iniciando conversão rápida {src_scheme} -> {dst_scheme} em {dev['path']}...")
+
+        thread = threading.Thread(
+            target=self.run_utility_worker,
+            args=(
+                ["--convert-pttable", dev["path"], target_scheme],
+                "Conversão Concluída",
+                f"Tabela convertida para {dst_scheme}!",
+                f"O pendrive foi convertido de {src_scheme} para {dst_scheme} em segundos mantendo todos os arquivos intactos.",
+                "Falha na Conversão",
+            ),
+            daemon=True,
+        )
+        thread.start()
 
     def start_clean_format(self, dev: dict, clean_fs: str):
         if self.is_running:
@@ -1875,14 +2095,20 @@ class WinUSBMakerApp:
         self.log(f"Iniciando limpeza e formatação em {clean_fs.upper()} ({dev['path']})...")
 
         thread = threading.Thread(
-            target=self.run_clean_worker,
-            args=(dev["path"], clean_fs),
+            target=self.run_utility_worker,
+            args=(
+                ["--format-clean", dev["path"], clean_fs],
+                "Pendrive Formatado",
+                "Limpeza concluída!",
+                f"O pendrive foi restaurado para uso comum em {clean_fs.upper()} (rótulo PENDRIVE).",
+                "Falha na Formatação",
+            ),
             daemon=True,
         )
         thread.start()
 
-    def run_clean_worker(self, dev_path: str, clean_fs: str):
-        tmp_dir = tempfile.mkdtemp(prefix="winusb_clean_")
+    def run_utility_worker(self, worker_args: list, ok_title: str, ok_head: str, ok_msg: str, err_title: str):
+        tmp_dir = tempfile.mkdtemp(prefix="winusb_util_")
         worker_file = os.path.join(tmp_dir, "worker.py")
 
         try:
@@ -1890,14 +2116,7 @@ class WinUSBMakerApp:
                 wf.write(WORKER_SCRIPT)
             os.chmod(worker_file, 0o755)
 
-            cmd = [
-                "pkexec",
-                "python3",
-                worker_file,
-                "--format-clean",
-                dev_path,
-                clean_fs,
-            ]
+            cmd = ["pkexec", "python3", worker_file] + worker_args
 
             proc = subprocess.Popen(
                 cmd,
@@ -1929,23 +2148,13 @@ class WinUSBMakerApp:
             if proc.returncode == 0 and not error_msg:
                 self.root.after(
                     0,
-                    lambda: self.show_alert(
-                        "Pendrive Formatado",
-                        "Limpeza concluída!",
-                        f"O pendrive foi restaurado para uso comum em {clean_fs.upper()} (rótulo PENDRIVE).",
-                        kind="success",
-                    ),
+                    lambda: self.show_alert(ok_title, ok_head, ok_msg, kind="success"),
                 )
             else:
                 msg_final = error_msg or "Operação cancelada ou erro na autenticação."
                 self.root.after(
                     0,
-                    lambda: self.show_alert(
-                        "Falha na Formatação",
-                        "Não foi possível limpar o pendrive",
-                        msg_final,
-                        kind="error",
-                    ),
+                    lambda: self.show_alert(err_title, "Não foi possível concluir", msg_final, kind="error"),
                 )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)

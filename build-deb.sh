@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="winusb-maker"
-APP_VERSION="2.4.2"
+APP_VERSION="2.5.0"
 ARCH="all"
 PKG_DIR="build/${APP_NAME}_${APP_VERSION}_${ARCH}"
 OUT_DEB="${APP_NAME}_${APP_VERSION}_${ARCH}.deb"
@@ -81,7 +81,7 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
-Depends: python3 (>= 3.8), python3-tk, parted, dosfstools, ntfs-3g, wimtools, exfatprogs, zenity, pkexec | policykit-1
+Depends: python3 (>= 3.8), python3-tk, parted, dosfstools, ntfs-3g, wimtools, exfatprogs, gdisk, zenity, pkexec | policykit-1
 Maintainer: Marcelo Feltrin <contato@mfeltrin.com.br>
 Homepage: https://github.com/marcfelt/winusb-maker
 Description: Criador de pendrive bootável do Windows em partição única
