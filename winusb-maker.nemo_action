@@ -1,0 +1,9 @@
+[Nemo Action]
+Active=true
+Name=Criar pendrive bootável com WinUSB Maker
+Comment=Gravar imagem ISO do Windows em pendrive USB (%F)
+Exec=winusb-maker %F
+Icon-Name=winusb-maker
+Selection=s
+Extensions=iso;ISO;
+Quote=double
